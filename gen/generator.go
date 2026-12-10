@@ -140,8 +140,9 @@ type YamlConfig struct {
 // expects. Both paths are relative to the object as wrapped under the resource's
 // cache data_path (see CacheDataPath).
 type YamlCacheRewrite struct {
-	From string `yaml:"from"`
-	To   string `yaml:"to"`
+	From        string `yaml:"from"`
+	To          string `yaml:"to"`
+	NullAsEmpty bool   `yaml:"null_as_empty"`
 }
 
 type YamlConfigAttribute struct {
@@ -576,6 +577,7 @@ var functions = template.FuncMap{
 	"isNestedSet":                 IsNestedSet,
 	"hasAttribute":                HasAttribute,
 	"cacheDataPath":               CacheDataPath,
+	"upper":                       strings.ToUpper,
 	"notInCacheAttributes":        NotInCacheAttributes,
 	"hasNotInCacheAttribute":      HasNotInCacheAttribute,
 	"goValueType":                 GoValueType,
@@ -709,16 +711,24 @@ func validateCacheRewrites(config *YamlConfig) {
 			log.Fatalf("%s: cache_rewrites entry {from: %s, to: %s} is unsafe: \"to\" is an ancestor of its own \"from\"; re-writing \"to\" would silently discard any sibling data living under it that isn't part of this rewrite", config.Name, rw.From, rw.To)
 		}
 	}
+	// related reports whether two paths are equal or one is nested under the other,
+	// i.e. whether writing or deleting one can touch the other's data.
+	related := func(x, y string) bool {
+		return x == y || isAncestor(segments(x), segments(y)) || isAncestor(segments(y), segments(x))
+	}
 	for i, a := range config.CacheRewrites {
 		for j, b := range config.CacheRewrites {
 			if i == j {
 				continue
 			}
-			if a.To == b.From {
-				log.Fatalf("%s: cache_rewrites entries {from: %s, to: %s} and {from: %s, to: %s} overlap: the first entry's \"to\" is the second entry's \"from\", so the value moved to \"to\" is deleted/overwritten by the other rewrite before it can be read back out of there", config.Name, a.From, a.To, b.From, b.To)
+			if related(a.To, b.From) {
+				log.Fatalf("%s: cache_rewrites entries {from: %s, to: %s} and {from: %s, to: %s} overlap: the first entry's \"to\" is, contains or is nested under the second entry's \"from\", so the value moved to \"to\" can be deleted/overwritten by the other rewrite before it can be read back out of there", config.Name, a.From, a.To, b.From, b.To)
 			}
-			if i < j && a.To == b.To {
-				log.Fatalf("%s: cache_rewrites entries {from: %s, to: %s} and {from: %s, to: %s} overlap: both write to the same \"to\", so the second SetRaw silently discards the first entry's write", config.Name, a.From, a.To, b.From, b.To)
+			if i < j && related(a.To, b.To) {
+				log.Fatalf("%s: cache_rewrites entries {from: %s, to: %s} and {from: %s, to: %s} overlap: their \"to\" paths are equal or nested, so one SetRaw can silently discard the other entry's write", config.Name, a.From, a.To, b.From, b.To)
+			}
+			if i < j && related(a.From, b.From) {
+				log.Fatalf("%s: cache_rewrites entries {from: %s, to: %s} and {from: %s, to: %s} overlap: their \"from\" paths are equal or nested, so the first entry's Delete removes the other entry's source before it is read", config.Name, a.From, a.To, b.From, b.To)
 			}
 		}
 	}
@@ -735,6 +745,11 @@ func validateCacheRewrites(config *YamlConfig) {
 //     in a value config didn't provide.
 func validateNotInCache(config *YamlConfig) {
 	for _, attr := range config.Attributes {
+		for _, child := range attr.Attributes {
+			if hasNotInCache(child) {
+				log.Fatalf("%s: nested attribute under %q sets not_in_cache; only top-level attributes are supported (ReadCache only re-injects top-level state values)", config.Name, attr.ModelName)
+			}
+		}
 		if !attr.NotInCache {
 			continue
 		}
@@ -744,19 +759,54 @@ func validateNotInCache(config *YamlConfig) {
 		if attr.Mandatory {
 			log.Fatalf("%s: attribute %q sets not_in_cache but is also mandatory; a mandatory attribute is always supplied by config/plan, so re-injecting the prior state value on a cached Read can only mask real drift on it, never legitimately fill in a value", config.Name, attr.ModelName)
 		}
+		if attr.Type != "String" && attr.Type != "Int64" && attr.Type != "Bool" {
+			log.Fatalf("%s: attribute %q sets not_in_cache on type %q; only String, Int64 and Bool attributes are supported", config.Name, attr.ModelName, attr.Type)
+		}
 	}
 }
 
-func augmentConfig(config *YamlConfig) {
+func hasNotInCache(attr YamlConfigAttribute) bool {
+	if attr.NotInCache {
+		return true
+	}
+	for _, child := range attr.Attributes {
+		if hasNotInCache(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateUseCache checks the settings every use_cache resource needs. The
+// generated loader requires cache_rest_endpoint to return a bare JSON array of
+// objects, each with an "id" (the ISE Open API list shape), and pages through it
+// with size/page query parameters.
+func validateUseCache(config *YamlConfig) {
+	if !config.UseCache {
+		if config.CacheRestEndpoint != "" || config.CachePageSize != 0 {
+			log.Fatalf("%s: cache_rest_endpoint/cache_page_size are set but use_cache is not true", config.Name)
+		}
+		return
+	}
+	if config.CacheRestEndpoint == "" {
+		log.Fatalf("%s: use_cache is true but cache_rest_endpoint is missing; set the bulk list endpoint (e.g. /api/v1/endpoint)", config.Name)
+	}
+	if config.NoResource || config.NoRead {
+		log.Fatalf("%s: use_cache requires a resource with a Read", config.Name)
+	}
 	// use_cache pages through cache_rest_endpoint by comparing the page length against
 	// cache_page_size; yamale cannot express "cache_page_size is required whenever
 	// use_cache is true", so a missing or non-positive value is caught here instead. Left
 	// unchecked, `len(values.Array()) < 0` in the generated ReadCache loop is never true,
 	// so the loop never terminates and hammers the API with an unbounded number of
 	// requests.
-	if config.UseCache && config.CachePageSize <= 0 {
+	if config.CachePageSize <= 0 {
 		log.Fatalf("%s: use_cache is true but cache_page_size is missing or <= 0; set cache_page_size (e.g. 100) or the generated cache loader will page forever", config.Name)
 	}
+}
+
+func augmentConfig(config *YamlConfig) {
+	validateUseCache(config)
 	validateCacheRewrites(config)
 	validateNotInCache(config)
 	for ia := range config.Attributes {

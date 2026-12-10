@@ -48,10 +48,13 @@ provider "ise" {
 ```
 
 Enabling caching loads the full paginated ISE endpoint inventory into memory on
-the first eligible endpoint read in each provider session. Leave it disabled
+the first eligible endpoint read in each provider session. Caching can also be
+enabled with the `ISE_ENDPOINT_CACHE` environment variable. Leave it disabled
 when managing only a small subset of a large ISE inventory.
 
-Bulk load errors and cache misses fall back to direct ERS reads. Imports use
-direct reads to populate attributes omitted by the bulk API.
+If the bulk load fails, Terraform shows a warning and the rest of the run falls
+back to direct ERS reads, one per endpoint. Cache misses also fall back to
+direct ERS reads. Imports use direct reads to populate attributes omitted by the
+bulk API.
 
 {{ .SchemaMarkdown | trimspace }}

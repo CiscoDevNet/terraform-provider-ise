@@ -22,12 +22,24 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// CacheRewrite is one entry of a resource's gen/definitions/*.yaml cache_rewrites
+// list (see ApplyCacheRewrites).
+type CacheRewrite struct {
+	From string
+	To   string
+	// NullAsEmpty writes an empty object at To when the value at From is JSON
+	// null or missing, for bulk APIs that return null (or nothing) where the item
+	// API returns an empty container.
+	NullAsEmpty bool
+}
+
 // ApplyCacheRewrites is the runtime implementation of a resource's
 // gen/definitions/*.yaml cache_rewrites list. Each entry is a {from, to} pair of
 // paths, both relative to the object as wrapped under the resource's cache
 // data_path (see the generator's CacheDataPath): if the value at "from" exists
 // and is not JSON null, it is deleted from "from" and re-written (as raw JSON,
-// preserving type) at "to".
+// preserving type) at "to". With NullAsEmpty, a null or missing "from" value is
+// written to "to" as an empty object instead of being skipped.
 //
 // This function trusts its input: the generator (gen/generator.go) statically
 // validates a resource's cache_rewrites before ever emitting a call to this
@@ -39,19 +51,27 @@ import (
 // and will reproduce the same silent data loss the validation exists to
 // prevent -- callers other than generated code must apply the same validation
 // (see gen/generator.go's validateCacheRewrites) before use.
-func ApplyCacheRewrites(body string, rewrites [][2]string) (string, error) {
+func ApplyCacheRewrites(body string, rewrites []CacheRewrite) (string, error) {
 	var err error
 	for _, rw := range rewrites {
-		from, to := rw[0], rw[1]
-		if val := gjson.Get(body, from); val.Exists() && val.Type != gjson.Null {
+		from, to := rw.From, rw.To
+		val := gjson.Get(body, from)
+		raw := val.Raw
+		if !val.Exists() || val.Type == gjson.Null {
+			if !rw.NullAsEmpty {
+				continue
+			}
+			raw = "{}"
+		}
+		if val.Exists() {
 			body, err = sjson.Delete(body, from)
 			if err != nil {
 				return body, err
 			}
-			body, err = sjson.SetRaw(body, to, val.Raw)
-			if err != nil {
-				return body, err
-			}
+		}
+		body, err = sjson.SetRaw(body, to, raw)
+		if err != nil {
+			return body, err
 		}
 	}
 	return body, nil

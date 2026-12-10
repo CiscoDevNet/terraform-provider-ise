@@ -21,10 +21,14 @@ package provider
 
 //template:begin imports
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/CiscoDevNet/terraform-provider-ise/internal/provider/helpers"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -68,7 +72,7 @@ func (r *EndpointResource) Metadata(ctx context.Context, req resource.MetadataRe
 func (r *EndpointResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		// This description is used by the documentation generator and the language server.
-		MarkdownDescription: helpers.NewAttributeDescription("This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set `endpoint_cache = true` in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.").String,
+		MarkdownDescription: helpers.NewAttributeDescription("This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set `endpoint_cache = true` in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory (Open API `/api/v1/endpoint`) when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.").String,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -211,8 +215,7 @@ func (r *EndpointResource) Configure(_ context.Context, req resource.ConfigureRe
 
 	r.client = req.ProviderData.(*IseProviderData).Client
 	r.cache = req.ProviderData.(*IseProviderData).Cache
-	r.cacheEnabled = true
-	r.cacheEnabled = req.ProviderData.(*IseProviderData).EndpointCache
+	r.cacheEnabled = req.ProviderData.(*IseProviderData).CacheEnabled["Endpoint"]
 }
 
 //template:end configure
@@ -321,6 +324,18 @@ func (r *EndpointResource) Read(ctx context.Context, req resource.ReadRequest, r
 	} else {
 		res, err = r.ReadCache(ctx, state)
 		if err != nil {
+			if ctx.Err() != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to retrieve object, got error: %s", ctx.Err()))
+				return
+			}
+			var loadErr *cacheLoadError
+			if errors.As(err, &loadErr) {
+				// Reported once, by the Read that ran the failed load. Every other Read in
+				// this provider session silently uses the direct GET fallback below.
+				tflog.Warn(ctx, "Endpoint: bulk cache load failed, falling back to direct GETs", map[string]any{"error": loadErr.err.Error()})
+				resp.Diagnostics.AddWarning("Endpoint read cache unavailable",
+					fmt.Sprintf("Loading the bulk inventory from /api/v1/endpoint failed, so every ise_endpoint in this run is read with an individual GET instead, which can be slow for large inventories. Error: %s", loadErr.err))
+			}
 			// A cache miss or a failed bulk load says nothing about whether the object
 			// exists. Only a direct item GET may trigger the 404 state-removal path.
 			tflog.Debug(ctx, "Endpoint: cache unavailable, falling back to direct GET", map[string]any{"error": err.Error()})
@@ -348,27 +363,58 @@ func (r *EndpointResource) Read(ctx context.Context, req resource.ReadRequest, r
 	resp.Diagnostics.Append(diags...)
 }
 
-//template:end read
-
-// ReadCache obtains all objects from the configured bulk endpoint once, then
-// returns the requested object in the response envelope expected by this ERS
-// resource's existing generated model mapper.
-//
-//template:begin readcache
+// ReadCache obtains all objects from the configured bulk endpoint once per
+// provider session (until a write invalidates them), then returns the requested
+// object in the response envelope expected by this resource's model mapper. It
+// lives in the read section so a resource opting into use_cache needs no
+// hand-added template markers.
 func (r *EndpointResource) ReadCache(ctx context.Context, state Endpoint) (gjson.Result, error) {
-	items, cacheHit, err := r.cache.GetOrLoad("Endpoint", func() (map[string]gjson.Result, error) {
+	items, cacheHit, err := r.cache.GetOrLoad(ctx, "Endpoint", func() (map[string]gjson.Result, error) {
 		allItems := make(map[string]gjson.Result)
+		// ISE answers a page past the end of the inventory with HTTP 400 (or 404)
+		// instead of an empty array, and the client retries 400 with exponential
+		// backoff. Later pages are therefore probed without retries: a 400/404 is
+		// confirmed by one more probe after a short pause (so a transient error does
+		// not truncate the snapshot) and then means the previous (full) page was the
+		// last one. That happens when the inventory is an exact multiple of the page
+		// size or shrank during the load. Any other error is re-requested with the
+		// regular retrying client, so a hung page can cost one extra request timeout.
+		//
+		// The probe uses a copy of the client. go-ise's Client only holds scalar
+		// settings and a shared *http.Client (safe for concurrent use), so a value
+		// copy is safe; revisit this if go-ise adds internal state to Client.
+		noRetryClient := *r.client
+		noRetryClient.MaxRetries = 0
+		pastEnd := func(err error) bool {
+			return err != nil && (strings.Contains(err.Error(), "StatusCode 400") || strings.Contains(err.Error(), "StatusCode 404"))
+		}
 		// Bound requests even if a broken server keeps returning new IDs forever.
 		const maxPages = 100000
 		for page := 1; page <= maxPages; page++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			separator := "?"
-			if strings.Contains("/api/v1/endpoint", "?") {
-				separator = "&"
+			path := fmt.Sprintf("/api/v1/endpoint?size=100&page=%d", page)
+			var res gjson.Result
+			var err error
+			if page > 1 {
+				res, err = noRetryClient.Get(path)
+				if pastEnd(err) {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(cacheEndOfListRecheckDelay):
+					}
+					res, err = noRetryClient.Get(path)
+				}
+				if pastEnd(err) {
+					tflog.Info(ctx, "Endpoint: bulk page past the end of the inventory, treating the previous page as the last one", map[string]any{"page": page, "error": err.Error()})
+					return allItems, nil
+				}
 			}
-			res, err := r.client.Get(fmt.Sprintf("/api/v1/endpoint%ssize=100&page=%d", separator, page))
+			if page == 1 || err != nil {
+				res, err = r.client.Get(path)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -385,7 +431,13 @@ func (r *EndpointResource) ReadCache(ctx context.Context, state Endpoint) (gjson
 				if _, exists := allItems[id]; !exists {
 					newIDs++
 				}
-				allItems[id] = value
+				// Store a compacted copy: the API pretty-prints its responses, and the
+				// copy lets the whole page's response body be garbage collected.
+				var compacted bytes.Buffer
+				if err := json.Compact(&compacted, []byte(value.Raw)); err != nil {
+					return nil, fmt.Errorf("bulk response on page %d contains invalid JSON: %w", page, err)
+				}
+				allItems[id] = gjson.Parse(compacted.String())
 			}
 			if len(values) > 0 && newIDs == 0 {
 				return nil, fmt.Errorf("bulk pagination made no progress on page %d", page)
@@ -397,6 +449,9 @@ func (r *EndpointResource) ReadCache(ctx context.Context, state Endpoint) (gjson
 		return nil, fmt.Errorf("bulk pagination exceeded %d pages", maxPages)
 	})
 	if err != nil {
+		if !cacheHit && ctx.Err() == nil {
+			return gjson.Result{}, &cacheLoadError{err: err}
+		}
 		return gjson.Result{}, err
 	}
 	if cacheHit {
@@ -415,8 +470,8 @@ func (r *EndpointResource) ReadCache(ctx context.Context, state Endpoint) (gjson
 	if err != nil {
 		return gjson.Result{}, err
 	}
-	body, err = helpers.ApplyCacheRewrites(body, [][2]string{
-		{"ERSEndPoint.customAttributes", "ERSEndPoint.customAttributes.customAttributes"},
+	body, err = helpers.ApplyCacheRewrites(body, []helpers.CacheRewrite{
+		{From: "ERSEndPoint.customAttributes", To: "ERSEndPoint.customAttributes.customAttributes", NullAsEmpty: true},
 	})
 	if err != nil {
 		return gjson.Result{}, err
@@ -436,7 +491,7 @@ func (r *EndpointResource) ReadCache(ctx context.Context, state Endpoint) (gjson
 	return gjson.Parse(body), nil
 }
 
-//template:end readcache
+//template:end read
 
 //template:begin update
 func (r *EndpointResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

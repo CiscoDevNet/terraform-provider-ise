@@ -4,7 +4,7 @@ name: Endpoint
 res_description:
   'This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set
   `endpoint_cache = true` in the provider configuration to enable a provider-scoped cache
-  populated from the full paginated ISE endpoint inventory when managing many endpoints.
+  populated from the full paginated ISE endpoint inventory (Open API `/api/v1/endpoint`) when managing many endpoints.
   Leave caching disabled when managing a small subset of a large inventory.'
 rest_endpoint: /ers/config/endpoint
 use_cache: true
@@ -14,10 +14,14 @@ cache_page_size: 100
 # ERSEndPoint (and this resource's fromBody/updateFromBody/toBody) expects them
 # double-nested (customAttributes.customAttributes.<key>). Without this rewrite every
 # cached Read collapses to an empty match, nulling custom_attributes and producing a
-# perpetual diff. mdmAttributes needs no rewrite: both APIs nest it one level deep.
+# perpetual diff. The bulk API returns null for an endpoint without custom attributes
+# where ERS returns an empty map, so null_as_empty (null or missing -> {}) keeps
+# `custom_attributes = {}` stable.
+# mdmAttributes needs no rewrite: both APIs nest it one level deep.
 cache_rewrites:
   - from: customAttributes
     to: customAttributes.customAttributes
+    null_as_empty: true
 data_source_name_query: true
 doc_category: Identity Management
 attributes:

@@ -3,12 +3,12 @@
 page_title: "ise_endpoint Resource - terraform-provider-ise"
 subcategory: "Identity Management"
 description: |-
-  This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set endpoint_cache = true in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.
+  This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set endpoint_cache = true in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory (Open API /api/v1/endpoint) when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.
 ---
 
 # ise_endpoint (Resource)
 
-This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set `endpoint_cache = true` in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.
+This resource can manage an Endpoint. Reads use per-resource ERS GETs by default. Set `endpoint_cache = true` in the provider configuration to enable a provider-scoped cache populated from the full paginated ISE endpoint inventory (Open API `/api/v1/endpoint`) when managing many endpoints. Leave caching disabled when managing a small subset of a large inventory.
 
 ## Example Usage
 

@@ -55,7 +55,11 @@ type IseProviderModel struct {
 	Insecure       types.Bool   `tfsdk:"insecure"`
 	Retries        types.Int64  `tfsdk:"retries"`
 	RequestTimeout types.Int64  `tfsdk:"request_timeout"`
-	EndpointCache  types.Bool   `tfsdk:"endpoint_cache"`
+	{{- range .}}
+	{{- if .UseCache}}
+	{{camelCase .Name}}Cache types.Bool `tfsdk:"{{snakeCase .Name}}_cache"`
+	{{- end}}
+	{{- end}}
 }
 
 // IseProviderData describes the data maintained by the provider.
@@ -63,7 +67,9 @@ type IseProviderData struct {
 	Client                  *ise.Client
 	NetworkDeviceGroupMutex *sync.Mutex
 	Cache                   *ThreadSafeCache
-	EndpointCache           bool
+	// CacheEnabled holds the per-resource read cache toggles (the provider's
+	// "<resource>_cache" attributes), keyed by the resource's cache key.
+	CacheEnabled map[string]bool
 }
 
 // Metadata returns the provider type name.
@@ -75,10 +81,14 @@ func (p *IseProvider) Metadata(_ context.Context, _ provider.MetadataRequest, re
 func (p *IseProvider) Schema(ctx context.Context, req provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
-			"endpoint_cache": schema.BoolAttribute{
-				MarkdownDescription: "Cache endpoint reads using the full paginated ISE endpoint inventory. Defaults to `false`, using one ERS GET per managed endpoint. Set to `true` when managing many endpoints to load the whole inventory into memory on the first eligible endpoint read in each provider session. Leave disabled when managing a small subset of a large ISE inventory.",
-				Optional: true,
+			{{- range .}}
+			{{- if .UseCache}}
+			"{{snakeCase .Name}}_cache": schema.BoolAttribute{
+				MarkdownDescription: "Cache `ise_{{snakeCase .Name}}` reads using the full paginated ISE inventory from the `{{.CacheRestEndpoint}}` Open API endpoint. Defaults to `false`, using one GET per managed object. Set to `true` when managing many objects to load the whole inventory into memory on the first eligible read in each provider session. Leave disabled when managing a small subset of a large ISE inventory. This can also be set as the ISE_{{upper (snakeCase .Name)}}_CACHE environment variable.",
+				Optional:            true,
 			},
+			{{- end}}
+			{{- end}}
 			"username": schema.StringAttribute{
 				MarkdownDescription: "Username for the ISE instance. This can also be set as the ISE_USERNAME environment variable.",
 				Optional:            true,
@@ -264,14 +274,27 @@ func (p *IseProvider) Configure(ctx context.Context, req provider.ConfigureReque
 		requestTimeout = config.RequestTimeout.ValueInt64()
 	}
 
-	if config.EndpointCache.IsUnknown() {
-		resp.Diagnostics.AddError("Unknown endpoint_cache", "The endpoint_cache setting must be known before configuring the ISE provider.")
+	cacheEnabled := make(map[string]bool)
+	{{- range .}}
+	{{- if .UseCache}}
+	if config.{{camelCase .Name}}Cache.IsUnknown() {
+		resp.Diagnostics.AddError("Unknown {{snakeCase .Name}}_cache", "The {{snakeCase .Name}}_cache setting must be known before configuring the ISE provider.")
 		return
 	}
-	endpointCache := false
-	if !config.EndpointCache.IsNull() {
-		endpointCache = config.EndpointCache.ValueBool()
+	if config.{{camelCase .Name}}Cache.IsNull() {
+		if cacheStr := os.Getenv("ISE_{{upper (snakeCase .Name)}}_CACHE"); cacheStr != "" {
+			enabled, err := strconv.ParseBool(cacheStr)
+			if err != nil {
+				resp.Diagnostics.AddError("Invalid ISE_{{upper (snakeCase .Name)}}_CACHE", "The ISE_{{upper (snakeCase .Name)}}_CACHE environment variable must be a boolean: "+err.Error())
+				return
+			}
+			cacheEnabled["{{camelCase .Name}}"] = enabled
+		}
+	} else {
+		cacheEnabled["{{camelCase .Name}}"] = config.{{camelCase .Name}}Cache.ValueBool()
 	}
+	{{- end}}
+	{{- end}}
 
 	// Create an ISE client and set it to the provider client
 	c, err := ise.NewClient(url, username, password, ise.Insecure(insecure), ise.MaxRetries(int(retries)), ise.RequestTimeout(time.Duration(requestTimeout)))
@@ -283,7 +306,7 @@ func (p *IseProvider) Configure(ctx context.Context, req provider.ConfigureReque
 		return
 	}
 
-	data := IseProviderData{Client: &c, NetworkDeviceGroupMutex: &sync.Mutex{}, Cache: NewThreadSafeCache(), EndpointCache: endpointCache}
+	data := IseProviderData{Client: &c, NetworkDeviceGroupMutex: &sync.Mutex{}, Cache: NewThreadSafeCache(), CacheEnabled: cacheEnabled}
 	resp.DataSourceData = &data
 	resp.ResourceData = &data
 }
@@ -324,6 +347,23 @@ func New(version string) func() provider.Provider {
 // deleting state.
 var errCacheMiss = errors.New("object not found in cache")
 
+// cacheEndOfListRecheckDelay is how long a use_cache bulk loader waits before
+// probing a page again when it answered HTTP 400/404 (ISE's past-the-end answer),
+// so a transient error does not truncate the snapshot. A variable for tests.
+var cacheEndOfListRecheckDelay = time.Second
+
+// cacheLoadError is returned by a use_cache resource's ReadCache only to the Read
+// that ran a failed bulk load (not to Reads that later receive the remembered
+// failure), so the failure can be surfaced once as a warning instead of being
+// logged for every managed object.
+type cacheLoadError struct {
+	err error
+}
+
+func (e *cacheLoadError) Error() string { return "bulk cache load failed: " + e.err.Error() }
+
+func (e *cacheLoadError) Unwrap() error { return e.err }
+
 // ThreadSafeCache stores bulk-read objects for one provider session. A miss is
 // loaded once per key, so Terraform parallelism cannot fan out duplicate list
 // requests for large inventories.
@@ -347,7 +387,10 @@ func (c *ThreadSafeCache) Delete(key string) {
 	delete(c.errors, key)
 }
 
-func (c *ThreadSafeCache) GetOrLoad(key string, load func() (map[string]gjson.Result, error)) (map[string]gjson.Result, bool, error) {
+// GetOrLoad returns the cached objects for key, loading them at most once per
+// generation. The returned bool is true when the result (objects or a remembered
+// failure) came from an earlier load rather than from this call's own load.
+func (c *ThreadSafeCache) GetOrLoad(ctx context.Context, key string, load func() (map[string]gjson.Result, error)) (map[string]gjson.Result, bool, error) {
 	for {
 		c.mu.Lock()
 		if value, found := c.items[key]; found {
@@ -362,7 +405,11 @@ func (c *ThreadSafeCache) GetOrLoad(key string, load func() (map[string]gjson.Re
 		}
 		if waiting, found := c.loading[key]; found {
 			c.mu.Unlock()
-			<-waiting
+			select {
+			case <-waiting:
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
 			continue
 		}
 		waiting := make(chan struct{})
@@ -374,10 +421,16 @@ func (c *ThreadSafeCache) GetOrLoad(key string, load func() (map[string]gjson.Re
 		c.mu.Lock()
 		delete(c.loading, key)
 		invalidated := c.generations[key] != generation
+		// A load aborted by its own Read's cancellation says nothing about the bulk
+		// endpoint; don't remember it, so a waiting Read can load again. Decide this
+		// from the loading Read's context, not from the error: an HTTP client or
+		// network timeout also wraps context.DeadlineExceeded, and must be
+		// remembered like any other bulk failure.
+		cancelled := ctx.Err() != nil
 		if !invalidated {
 			if err == nil {
 				c.items[key] = value
-			} else {
+			} else if !cancelled {
 				c.errors[key] = err
 			}
 		}
