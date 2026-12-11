@@ -1,6 +1,7 @@
 ## 0.5.3
 
 - Fix request bodies of `ise_license_tier_state` (nested array sent instead of a list of objects, HTTP 400), `ise_trustsec_egress_push_matrix` and the `*_update_rank` resources: generated code no longer calls `sjson.Set` with an empty path, which `sjson` 1.2.7 treats as a root array append instead of rejecting
+- Fix `ise_endpoint` ignoring the configured `group_id` and `profile_id` when the endpoint already exists in ISE
 
 ## 0.5.2
 
