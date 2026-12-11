@@ -228,64 +228,43 @@ func (r *EndpointResource) Create(ctx context.Context, req resource.CreateReques
 	if err == nil {
 		locationElements := strings.Split(location, "/")
 		plan.Id = types.StringValue(locationElements[len(locationElements)-1])
-
-		// profile_id is Optional+Computed: ISE assigns it (empty for dynamic endpoints
-		// until the profiler runs). Read the created object back so the Computed value
-		// is known after apply, as the framework requires.
-		res, err := r.client.Get(plan.getPath() + "/" + url.PathEscape(plan.Id.ValueString()))
-		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to read back created object (GET), got error: %s, %s", err, res.String()))
-			return
-		}
-		if value := res.Get("ERSEndPoint.profileId"); value.Exists() && value.String() != "" {
-			plan.ProfileId = types.StringValue(value.String())
-		} else {
-			plan.ProfileId = types.StringNull()
-		}
-		if value := res.Get("ERSEndPoint.groupId"); value.Exists() && value.String() != "" {
-			plan.GroupId = types.StringValue(value.String())
-		} else {
-			plan.GroupId = types.StringNull()
-		}
-
-		tflog.Debug(ctx, fmt.Sprintf("%s: Create finished successfully", plan.Id.ValueString()))
-
-		diags = resp.State.Set(ctx, &plan)
-		resp.Diagnostics.Append(diags...)
-		return
 	} else {
+		// Endpoint already exists: update it with the planned values.
 		res, err := r.client.Get(plan.getPath() + "/name/" + url.PathEscape(plan.Name.ValueString()))
 		if err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to retrieve object (GET), got error: %s, %s", err, res.String()))
 			return
 		}
 		plan.Id = types.StringValue(res.Get("ERSEndPoint.id").String())
-		// Resolve the Optional+Computed profile_id from the existing object so it is
-		// known after apply (see the create branch above for rationale).
-		if value := res.Get("ERSEndPoint.profileId"); value.Exists() && value.String() != "" {
-			plan.ProfileId = types.StringValue(value.String())
-		} else {
-			plan.ProfileId = types.StringNull()
-		}
-		if value := res.Get("ERSEndPoint.groupId"); value.Exists() && value.String() != "" {
-			plan.GroupId = types.StringValue(value.String())
-		} else {
-			plan.GroupId = types.StringNull()
-		}
 		tflog.Debug(ctx, fmt.Sprintf("%s: Resource already exists, updating existing resource", plan.Id.ValueString()))
-		// Update existing object
-		body := plan.toBody(ctx, Endpoint{})
 		res, err = r.client.Put(plan.getPath()+"/"+url.PathEscape(plan.Id.ValueString()), body)
 		if err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to configure object (PUT), got error: %s, %s", err, res.String()))
 			return
 		}
-
-		tflog.Debug(ctx, fmt.Sprintf("%s: Update finished successfully", plan.Id.ValueString()))
-
-		diags = resp.State.Set(ctx, &plan)
-		resp.Diagnostics.Append(diags...)
 	}
+
+	// Read back the Computed group_id/profile_id assigned by ISE.
+	res, err := r.client.Get(plan.getPath() + "/" + url.PathEscape(plan.Id.ValueString()))
+	if err != nil {
+		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to read back created object (GET), got error: %s, %s", err, res.String()))
+		return
+	}
+	if value := res.Get("ERSEndPoint.profileId"); value.Exists() && value.String() != "" {
+		plan.ProfileId = types.StringValue(value.String())
+	} else {
+		plan.ProfileId = types.StringNull()
+	}
+	if value := res.Get("ERSEndPoint.groupId"); value.Exists() && value.String() != "" {
+		plan.GroupId = types.StringValue(value.String())
+	} else {
+		plan.GroupId = types.StringNull()
+	}
+
+	tflog.Debug(ctx, fmt.Sprintf("%s: Create finished successfully", plan.Id.ValueString()))
+
+	diags = resp.State.Set(ctx, &plan)
+	resp.Diagnostics.Append(diags...)
 }
 
 //template:begin read
